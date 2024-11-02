@@ -17,3 +17,6 @@ eframe = { version = "0.21.0", default-features = false, features = [
 # You only need serde if you want app persistence:
 serde = { version = "1", features = ["derive"] }
 rand = "0.8.5"
+dashmap = "6.1.0"
+itertools = "0.13.0"
+oneshot = "0.1.8"

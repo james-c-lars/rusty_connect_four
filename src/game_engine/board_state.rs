@@ -1,14 +1,7 @@
-use std::{
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
-
 use crate::{
     consts::BOARD_WIDTH,
     game_engine::{
         board::{Board, FullColumn},
-        transposition::{IsFlipped, TranspositionTable},
-        win_check::{is_game_over, GameOver},
     },
 };
 
@@ -152,235 +145,235 @@ impl BoardState {
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    // use std::{cell::RefCell, rc::Rc};
 
-    use crate::{
-        consts::BOARD_WIDTH,
-        game_engine::{
-            board::{Board, OutOfBounds},
-            board_state::{BoardState, GameOver, IDEAL_COLUMNS_FIRST},
-            transposition::TranspositionTable,
-        },
-    };
+    // use crate::{
+    //     consts::BOARD_WIDTH,
+    //     game_engine::{
+    //         board::{Board, OutOfBounds},
+    //         board_state::{BoardState, GameOver, IDEAL_COLUMNS_FIRST},
+    //         transposition::TranspositionTable,
+    //     },
+    // };
 
-    #[test]
-    fn generate_children() {
-        let board = Board::from_arrays([
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 2, 0, 0, 0],
-            [0, 0, 0, 2, 0, 0, 0],
-            [0, 0, 0, 2, 0, 0, 0],
-            [0, 0, 0, 1, 0, 0, 0],
-        ]);
+    // #[test]
+    // fn generate_children() {
+    //     let board = Board::from_arrays([
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 2, 0, 0, 0],
+    //         [0, 0, 0, 2, 0, 0, 0],
+    //         [0, 0, 0, 2, 0, 0, 0],
+    //         [0, 0, 0, 1, 0, 0, 0],
+    //     ]);
 
-        let mut board_state = BoardState::new(board, false);
-        let mut table = TranspositionTable::default();
-        board_state.generate_children(&mut table);
+    //     let mut board_state = BoardState::new(board, false);
+    //     let mut table = TranspositionTable::default();
+    //     board_state.generate_children(&mut table);
 
-        for (i, child) in board_state.children.iter().enumerate() {
-            assert_eq!(
-                child.get_last_move() as usize,
-                IDEAL_COLUMNS_FIRST[i] as usize
-            );
-            assert_eq!(child.state.borrow().is_game_over(), GameOver::NoWin);
-            assert_eq!(child.state.borrow().get_turn(), true);
-            assert_eq!(child.state.borrow().children.len(), 0);
+    //     for (i, child) in board_state.children.iter().enumerate() {
+    //         assert_eq!(
+    //             child.get_last_move() as usize,
+    //             IDEAL_COLUMNS_FIRST[i] as usize
+    //         );
+    //         assert_eq!(child.state.borrow().is_game_over(), GameOver::NoWin);
+    //         assert_eq!(child.state.borrow().get_turn(), true);
+    //         assert_eq!(child.state.borrow().children.len(), 0);
 
-            assert_eq!(child.state.borrow().board.get_piece(3, 0).unwrap(), false);
-        }
+    //         assert_eq!(child.state.borrow().board.get_piece(3, 0).unwrap(), false);
+    //     }
 
-        assert_eq!(
-            // Here the 0th child is really column 4, due to the alpha-beta move generation optimization
-            board_state.children[0].state.borrow().board.get_piece(3, 4),
-            Ok(false)
-        );
+    //     assert_eq!(
+    //         // Here the 0th child is really column 4, due to the alpha-beta move generation optimization
+    //         board_state.children[0].state.borrow().board.get_piece(3, 4),
+    //         Ok(false)
+    //     );
 
-        let board = Board::from_arrays([
-            [2, 0, 2, 1, 2, 2, 2],
-            [1, 1, 1, 2, 1, 1, 1],
-            [2, 2, 1, 1, 1, 2, 1],
-            [1, 1, 2, 2, 1, 1, 2],
-            [2, 2, 1, 1, 2, 2, 1],
-            [2, 2, 1, 1, 2, 1, 2],
-        ]);
+    //     let board = Board::from_arrays([
+    //         [2, 0, 2, 1, 2, 2, 2],
+    //         [1, 1, 1, 2, 1, 1, 1],
+    //         [2, 2, 1, 1, 1, 2, 1],
+    //         [1, 1, 2, 2, 1, 1, 2],
+    //         [2, 2, 1, 1, 2, 2, 1],
+    //         [2, 2, 1, 1, 2, 1, 2],
+    //     ]);
 
-        let mut board_state = BoardState::new(board, true);
-        let mut table = TranspositionTable::default();
-        board_state.generate_children(&mut table);
+    //     let mut board_state = BoardState::new(board, true);
+    //     let mut table = TranspositionTable::default();
+    //     board_state.generate_children(&mut table);
 
-        for child in board_state.children.iter() {
-            assert_eq!(child.get_last_move() as usize, 1);
-            assert_eq!(child.state.borrow().is_game_over(), GameOver::Tie);
-            assert_eq!(child.state.borrow().get_turn(), false);
-            assert_eq!(child.state.borrow().children.len(), 0);
+    //     for child in board_state.children.iter() {
+    //         assert_eq!(child.get_last_move() as usize, 1);
+    //         assert_eq!(child.state.borrow().is_game_over(), GameOver::Tie);
+    //         assert_eq!(child.state.borrow().get_turn(), false);
+    //         assert_eq!(child.state.borrow().children.len(), 0);
 
-            assert_eq!(
-                child
-                    .state
-                    .borrow()
-                    .board
-                    .get_piece(child.get_last_move(), 5)
-                    .unwrap(),
-                true
-            );
-        }
+    //         assert_eq!(
+    //             child
+    //                 .state
+    //                 .borrow()
+    //                 .board
+    //                 .get_piece(child.get_last_move(), 5)
+    //                 .unwrap(),
+    //             true
+    //         );
+    //     }
 
-        let board = Board::from_arrays([
-            [2, 0, 2, 1, 2, 2, 2],
-            [1, 1, 1, 2, 1, 1, 1],
-            [2, 2, 1, 1, 1, 2, 1],
-            [1, 1, 2, 2, 1, 1, 2],
-            [2, 2, 1, 1, 2, 2, 1],
-            [2, 2, 1, 1, 2, 1, 2],
-        ]);
+    //     let board = Board::from_arrays([
+    //         [2, 0, 2, 1, 2, 2, 2],
+    //         [1, 1, 1, 2, 1, 1, 1],
+    //         [2, 2, 1, 1, 1, 2, 1],
+    //         [1, 1, 2, 2, 1, 1, 2],
+    //         [2, 2, 1, 1, 2, 2, 1],
+    //         [2, 2, 1, 1, 2, 1, 2],
+    //     ]);
 
-        let mut board_state = BoardState::new(board, false);
-        let mut table = TranspositionTable::default();
-        board_state.generate_children(&mut table);
+    //     let mut board_state = BoardState::new(board, false);
+    //     let mut table = TranspositionTable::default();
+    //     board_state.generate_children(&mut table);
 
-        for child in board_state.children.iter() {
-            assert_eq!(child.get_last_move() as usize, 1);
-            assert_eq!(child.state.borrow().is_game_over(), GameOver::OneWins);
-            assert_eq!(child.state.borrow().get_turn(), true);
-            assert_eq!(child.state.borrow().children.len(), 0);
+    //     for child in board_state.children.iter() {
+    //         assert_eq!(child.get_last_move() as usize, 1);
+    //         assert_eq!(child.state.borrow().is_game_over(), GameOver::OneWins);
+    //         assert_eq!(child.state.borrow().get_turn(), true);
+    //         assert_eq!(child.state.borrow().children.len(), 0);
 
-            assert_eq!(
-                child
-                    .state
-                    .borrow()
-                    .board
-                    .get_piece(child.get_last_move(), 5)
-                    .unwrap(),
-                false
-            );
-        }
+    //         assert_eq!(
+    //             child
+    //                 .state
+    //                 .borrow()
+    //                 .board
+    //                 .get_piece(child.get_last_move(), 5)
+    //                 .unwrap(),
+    //             false
+    //         );
+    //     }
 
-        assert_eq!(board_state.children.len(), 1);
+    //     assert_eq!(board_state.children.len(), 1);
 
-        let board = Board::from_arrays([
-            [0, 0, 0, 0, 0, 1, 0],
-            [0, 0, 0, 0, 0, 1, 0],
-            [0, 0, 0, 0, 0, 1, 0],
-            [1, 0, 0, 0, 0, 2, 0],
-            [1, 1, 0, 0, 0, 2, 0],
-            [1, 1, 1, 0, 0, 2, 0],
-        ]);
+    //     let board = Board::from_arrays([
+    //         [0, 0, 0, 0, 0, 1, 0],
+    //         [0, 0, 0, 0, 0, 1, 0],
+    //         [0, 0, 0, 0, 0, 1, 0],
+    //         [1, 0, 0, 0, 0, 2, 0],
+    //         [1, 1, 0, 0, 0, 2, 0],
+    //         [1, 1, 1, 0, 0, 2, 0],
+    //     ]);
 
-        let mut board_state = BoardState::new(board, true);
-        let mut table = TranspositionTable::default();
-        board_state.generate_children(&mut table);
+    //     let mut board_state = BoardState::new(board, true);
+    //     let mut table = TranspositionTable::default();
+    //     board_state.generate_children(&mut table);
 
-        for child in board_state.children.iter() {
-            assert_eq!(child.state.borrow().is_game_over(), GameOver::NoWin);
-            assert_eq!(child.state.borrow().get_turn(), false);
-            assert_eq!(child.state.borrow().children.len(), 0);
+    //     for child in board_state.children.iter() {
+    //         assert_eq!(child.state.borrow().is_game_over(), GameOver::NoWin);
+    //         assert_eq!(child.state.borrow().get_turn(), false);
+    //         assert_eq!(child.state.borrow().children.len(), 0);
 
-            let col = child.get_last_move();
-            assert_eq!(
-                child
-                    .state
-                    .borrow()
-                    .board
-                    .get_piece(col, child.state.borrow().board.get_height(col) - 1)
-                    .unwrap(),
-                true
-            );
+    //         let col = child.get_last_move();
+    //         assert_eq!(
+    //             child
+    //                 .state
+    //                 .borrow()
+    //                 .board
+    //                 .get_piece(col, child.state.borrow().board.get_height(col) - 1)
+    //                 .unwrap(),
+    //             true
+    //         );
 
-            if col != 0 {
-                assert_eq!(child.state.borrow().board.get_piece(0, 3), Err(OutOfBounds));
-            }
-        }
+    //         if col != 0 {
+    //             assert_eq!(child.state.borrow().board.get_piece(0, 3), Err(OutOfBounds));
+    //         }
+    //     }
 
-        assert_eq!(board_state.children.len(), 6);
+    //     assert_eq!(board_state.children.len(), 6);
 
-        let board = Board::from_arrays([
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0],
-            [1, 1, 1, 1, 0, 0, 0],
-        ]);
+    //     let board = Board::from_arrays([
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [1, 1, 1, 1, 0, 0, 0],
+    //     ]);
 
-        let mut board_state = BoardState::new(board, true);
-        let mut table = TranspositionTable::default();
+    //     let mut board_state = BoardState::new(board, true);
+    //     let mut table = TranspositionTable::default();
 
-        for _ in board_state.generate_children(&mut table).iter() {
-            panic!("A winning game should never generate children!");
-        }
+    //     for _ in board_state.generate_children(&mut table).iter() {
+    //         panic!("A winning game should never generate children!");
+    //     }
 
-        assert_eq!(board_state.children.len(), 0);
-    }
+    //     assert_eq!(board_state.children.len(), 0);
+    // }
 
-    #[test]
-    fn narrow_possibilities() {
-        let board = Board::from_arrays([
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 0, 0, 0, 0],
-            [0, 0, 0, 2, 0, 0, 0],
-            [0, 0, 0, 2, 0, 0, 0],
-            [0, 0, 0, 2, 0, 0, 0],
-            [0, 0, 0, 1, 0, 0, 0],
-        ]);
+    // #[test]
+    // fn narrow_possibilities() {
+    //     let board = Board::from_arrays([
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 0, 0, 0, 0],
+    //         [0, 0, 0, 2, 0, 0, 0],
+    //         [0, 0, 0, 2, 0, 0, 0],
+    //         [0, 0, 0, 2, 0, 0, 0],
+    //         [0, 0, 0, 1, 0, 0, 0],
+    //     ]);
 
-        for i in 0..BOARD_WIDTH {
-            let mut board_state: Rc<RefCell<BoardState>> =
-                RefCell::new(BoardState::new(board.clone(), false)).into();
-            let mut table = TranspositionTable::default();
-            board_state.borrow_mut().generate_children(&mut table);
+    //     for i in 0..BOARD_WIDTH {
+    //         let mut board_state: Rc<RefCell<BoardState>> =
+    //             RefCell::new(BoardState::new(board.clone(), false)).into();
+    //         let mut table = TranspositionTable::default();
+    //         board_state.borrow_mut().generate_children(&mut table);
 
-            for child in board_state.borrow().children.iter() {
-                child.state.borrow_mut().generate_children(&mut table);
-            }
+    //         for child in board_state.borrow().children.iter() {
+    //             child.state.borrow_mut().generate_children(&mut table);
+    //         }
 
-            let mut board_clone = board.clone();
-            board_clone.drop_piece(i, false).unwrap();
+    //         let mut board_clone = board.clone();
+    //         board_clone.drop_piece(i, false).unwrap();
 
-            board_state = board_state.take().narrow_possibilities(i);
+    //         board_state = board_state.take().narrow_possibilities(i);
 
-            assert_eq!(board_state.borrow().board, board_clone);
-            assert_eq!(board_state.borrow().is_game_over(), GameOver::NoWin);
-            assert_eq!(board_state.borrow().get_turn(), true);
-            assert_eq!(board_state.borrow().children.len(), 7);
-        }
-    }
+    //         assert_eq!(board_state.borrow().board, board_clone);
+    //         assert_eq!(board_state.borrow().is_game_over(), GameOver::NoWin);
+    //         assert_eq!(board_state.borrow().get_turn(), true);
+    //         assert_eq!(board_state.borrow().children.len(), 7);
+    //     }
+    // }
 
-    #[test]
-    #[should_panic]
-    fn narrow_possibilities_panic() {
-        let board = Board::from_arrays([
-            [0, 0, 0, 0, 0, 0, 2],
-            [0, 0, 0, 0, 1, 0, 2],
-            [0, 0, 0, 1, 2, 0, 2],
-            [0, 0, 2, 1, 1, 0, 1],
-            [0, 1, 1, 2, 1, 0, 1],
-            [0, 2, 1, 1, 2, 0, 1],
-        ]);
+    // #[test]
+    // #[should_panic]
+    // fn narrow_possibilities_panic() {
+    //     let board = Board::from_arrays([
+    //         [0, 0, 0, 0, 0, 0, 2],
+    //         [0, 0, 0, 0, 1, 0, 2],
+    //         [0, 0, 0, 1, 2, 0, 2],
+    //         [0, 0, 2, 1, 1, 0, 1],
+    //         [0, 1, 1, 2, 1, 0, 1],
+    //         [0, 2, 1, 1, 2, 0, 1],
+    //     ]);
 
-        let mut board_state = BoardState::new(board, true);
-        let mut table = TranspositionTable::default();
-        board_state.generate_children(&mut table);
+    //     let mut board_state = BoardState::new(board, true);
+    //     let mut table = TranspositionTable::default();
+    //     board_state.generate_children(&mut table);
 
-        board_state.narrow_possibilities(6);
-    }
+    //     board_state.narrow_possibilities(6);
+    // }
 
-    #[test]
-    fn get_depth() {
-        let mut board_state = BoardState::new(Board::default(), false);
+    // #[test]
+    // fn get_depth() {
+    //     let mut board_state = BoardState::new(Board::default(), false);
 
-        for i in 0..21 {
-            assert_eq!(i, board_state.get_depth());
-            board_state.board.drop_piece(i % 7, (i % 2) == 0).unwrap();
-        }
-    }
+    //     for i in 0..21 {
+    //         assert_eq!(i, board_state.get_depth());
+    //         board_state.board.drop_piece(i % 7, (i % 2) == 0).unwrap();
+    //     }
+    // }
 
-    #[test]
-    fn gameover_conversion() {
-        for i in 0..4 {
-            let game = GameOver::from(i);
-            let new_i = game as u8;
-            assert_eq!(i, new_i);
-        }
-    }
+    // #[test]
+    // fn gameover_conversion() {
+    //     for i in 0..4 {
+    //         let game = GameOver::from(i);
+    //         let new_i = game as u8;
+    //         assert_eq!(i, new_i);
+    //     }
+    // }
 }

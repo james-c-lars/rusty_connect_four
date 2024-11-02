@@ -1,226 +1,386 @@
 use std::{
-    cell::RefCell,
-    cmp::max,
-    collections::HashMap,
-    rc::{Rc, Weak},
+    iter::zip,
+    num::{NonZeroU32, NonZeroUsize},
+    sync::{
+        mpsc::{channel, Receiver, Sender},
+        Arc,
+    },
+    thread,
 };
+
+use itertools::{Itertools, Position};
 
 use crate::{
+    consts::BOARD_WIDTH,
     game_engine::{
-        board_state::BoardState, transposition::TranspositionTable, win_check::GameOver,
+        board::Board,
+        partition::{
+            BoardVec, ChildIndexArray, ParitionedContainer, PartitionedArray, PartitionedSlice,
+            PartitionedSliceMut,
+        },
+        transposition::TranspositionTable,
+        tree::{BoardIndex, Children, IndexPrimitive, Layer, PlayerTurn},
     },
-    log::PerfTimer,
 };
 
-/// Iterator used to generate a BoardState decision tree. Each iteration will
-/// return how many new board states were generated.
-///
-/// Iteration will stop when the decision tree is complete.
-#[derive(Debug)]
-pub struct LayerGenerator {
-    // TODO: Could these be HashSets? Prevent duplicate calls to generate_children
-    generation_1: Vec<Rc<RefCell<BoardState>>>,
-    generation_2: Vec<Rc<RefCell<BoardState>>>,
-    generation_1_is_new: bool,
-    table: TranspositionTable<Weak<RefCell<BoardState>>>,
+type PseudoBoardIndex = BoardIndex;
+
+#[derive(Debug, Clone)]
+struct ThreadId {
+    id: u8,
 }
 
-impl LayerGenerator {
-    /// Gets the newest of the two stored generations.
-    ///
-    /// The new generation will be the one at the bottom of the decision tree.
-    fn get_new_generation(&mut self) -> &mut Vec<Rc<RefCell<BoardState>>> {
-        if self.generation_1_is_new {
-            &mut self.generation_1
-        } else {
-            &mut self.generation_2
-        }
-    }
-
-    /// Gets the previous of the two stored generations.
-    ///
-    /// The previous generation will be the next-to-last layer of the decision tree.
-    fn get_previous_generation(&mut self) -> &mut Vec<Rc<RefCell<BoardState>>> {
-        if self.generation_1_is_new {
-            &mut self.generation_2
-        } else {
-            &mut self.generation_1
-        }
-    }
-
-    /// Gets the sizes of the internal buffers.
-    pub fn buffer_size(&self) -> usize {
-        self.generation_1.len() + self.generation_2.len()
-    }
-
-    /// Returns a reference to the TranspositionTable used to generate BoardStates.
-    pub fn table_ref(&self) -> &TranspositionTable<Weak<RefCell<BoardState>>> {
-        &self.table
-    }
-
-    /// Constructs a new LayerGenerator for a given BoardState.
-    pub fn new(table: TranspositionTable<Weak<RefCell<BoardState>>>) -> LayerGenerator {
-        assert_ne!(table.len(), 0);
-
-        let (previous_generation, new_generation) = LayerGenerator::get_bottom_two_layers(&table);
-
-        LayerGenerator {
-            generation_1: previous_generation,
-            generation_2: new_generation,
-            generation_1_is_new: false,
-            table,
-        }
-    }
-
-    /// Restarts the LayerGeneration process, rescanning the tranposition table.
-    pub fn restart(&mut self) {
-        let timer = PerfTimer::start("Restart Layer Generator [Clean]");
-        // In order to determine which leaves aren't in use we need to remove our own
-        //  references to them.
-        self.generation_1.clear();
-        self.generation_2.clear();
-        self.table.clean();
-        timer.stop();
-
-        let timer = PerfTimer::start("Restart Layer Generator [Get Bottom Two Layers]");
-        let (previous_generation, new_generation) =
-            LayerGenerator::get_bottom_two_layers(&self.table);
-        timer.stop();
-
-        self.generation_1 = previous_generation;
-        self.generation_2 = new_generation;
-        self.generation_1_is_new = false;
-    }
-
-    /// Finds the BoardStates at the bottom of the decision tree and returns
-    ///  vectors to them.
-    ///
-    /// Helper function for use in creating a new LayerGenerator.
-    ///
-    /// Returns a tuple of (previous_generation, new_generation).
-    fn get_bottom_two_layers(
-        table: &TranspositionTable<Weak<RefCell<BoardState>>>,
-    ) -> (Vec<Rc<RefCell<BoardState>>>, Vec<Rc<RefCell<BoardState>>>) {
-        let mut depth_sorted_nodes: HashMap<u8, Vec<Rc<RefCell<BoardState>>>> = HashMap::new();
-        let mut max_depth = 0;
-
-        for (_, weak_ref) in table.iter() {
-            if let Some(board_state) = weak_ref.upgrade() {
-                if board_state.borrow().children.len() > 0
-                    || board_state.borrow().is_game_over() != GameOver::NoWin
-                {
-                    continue;
-                }
-
-                let current_depth = board_state.borrow().get_depth();
-                max_depth = max(current_depth, max_depth);
-
-                if current_depth == max_depth || current_depth + 1 == max_depth {
-                    if let Some(depth_array) = depth_sorted_nodes.get_mut(&current_depth) {
-                        depth_array.push(board_state);
-                    } else {
-                        depth_sorted_nodes.insert(current_depth, vec![board_state]);
-                    }
-                }
-            }
-        }
-
-        let mut previous_generation;
-        let mut new_generation;
-        if max_depth > 0 {
-            previous_generation = depth_sorted_nodes
-                .remove(&(max_depth - 1))
-                .unwrap_or(Vec::new());
-            new_generation = depth_sorted_nodes.remove(&max_depth).unwrap();
-
-            if previous_generation.len() == 0 {
-                previous_generation = new_generation;
-                new_generation = Vec::new();
-            }
-        } else {
-            // Max Depth = 0 when starting a new game or at the end of a game
-            previous_generation = depth_sorted_nodes.remove(&max_depth).unwrap_or(Vec::new());
-            new_generation = Vec::new();
-        }
-
-        (previous_generation, new_generation)
+impl ThreadId {
+    pub fn as_usize(&self) -> usize {
+        self.id as usize
     }
 }
 
-impl Iterator for LayerGenerator {
-    type Item = usize;
+#[derive(Debug, PartialEq, Eq, Clone)]
+enum FutureThreadOffset {
+    /// If the thread has already finished, this will be the offset for its children
+    Finalized(IndexPrimitive),
+    /// If the thread isn't yet done yet and we don't know its offset
+    Unfinalized,
+}
 
-    fn next(&mut self) -> Option<Self::Item> {
-        // If there are still BoardStates in the previous generation, we can
-        //  continue computing from there
-        if let Some(board_state) = self.get_previous_generation().pop() {
-            let generated_children = board_state.borrow_mut().generate_children(&mut self.table);
-            let num_generated = generated_children.len();
+pub fn generate_layer(layer: &mut Layer, thread_count: NonZeroUsize) -> Layer {
+    assert!(!layer.children.is_generated());
+    let thread_count = thread_count.get();
 
-            self.get_new_generation().extend(generated_children);
+    let next_turn = layer.player_turn.next();
 
-            Some(num_generated)
-        } else if self.get_new_generation().len() > 0 {
-            // Otherwise, as long as there are a new set of BoardStates for
-            //  us to compute children for, we can continue computing for
-            //  the new set of BoardStates
+    // The order we initialize the following arrays/vectors is meant to limit fragmentation after clean-up
+    // We start with the arrays that will stick around the longest
+    //   child_indices_pseudo_indices eventually will become the parent layer's boards_children array
+    // Then an array that will be eventually shrunk in size
+    //   child_boards is initialized at a bigger size than it will need (most of the time)
+    // Finally any arrays that will be discarded/deallocated
+    //   child_indices_thread_ids is used for helping to turn PseudoBoardIndexes into BoardIndexes, but doesn't
+    //   need to stick around
 
-            // To do this, we flip our generation vectors
-            // The empty previous_generation vector becomes the new new_generation
-            //  vector and the full new_generation vector becomes the new
-            //  previous_generation vector
-            self.generation_1_is_new = !self.generation_1_is_new;
+    // This uses PseudoBoardIndexes rather than true BoardIndexes because we don't know
+    // what the final index for each child in the child_boards array will be until after
+    // computation is finished and a thread is copying its data into the child_boards array.
+    let mut child_indices_pseudo_indices = ChildIndexArray::new(None, layer.boards.len());
 
-            self.next()
+    // Overallocating here saves us having to dynamically reallocate as we learn the true
+    // size of the child board array.
+    // Each parent board could lead to up to BOARD_WIDRTH child boards
+    let mut child_boards = BoardVec::new_from(0, layer.boards.len() * BOARD_WIDTH);
+    let mut child_boards_used = 0; // The true length of child_boards
+
+    let mut child_indices_thread_ids =
+        PartitionedArray::<BOARD_WIDTH, _>::new(None, layer.boards.len());
+
+    // Each thread will take up a certain amount of space in the child_boards array, but this
+    // amount isn't known at compile time. It can only be determined by figuring out how
+    // many children the thread's parent boards have (minus any duplicates due to transposition).
+    // This vector of future thread offsets will be where we record each threads starting position
+    // in the child boards array.
+    let mut thread_offsets = vec![FutureThreadOffset::Unfinalized; thread_count];
+
+    // We use scope so that we can distribute out mutable slices into child_boards and child_indices
+    // but then have the parent thread regain mutable access to the underlying data once the child
+    // threads finish
+    thread::scope(|s| {
+        let (sender, receiver) = channel();
+
+        // First we spawn the initial threads and divide up the parent boards between them
+        spawn_children(
+            s,
+            &layer,
+            thread_count,
+            next_turn,
+            child_indices_pseudo_indices.as_slice_mut(),
+            child_indices_thread_ids.as_slice_mut(),
+            sender,
+        );
+
+        // Now that the threads are processing we wait for them to finish generation.
+        handle_generation_completion(
+            thread_count,
+            receiver,
+            &mut thread_offsets,
+            &mut child_boards_used,
+            child_boards.as_slice_mut(),
+        );
+    });
+
+    // Now that all the different threads have copied their data into child_indices and child_boards all
+    // that's left is clean-up from the parent thread.
+    // This process involves finalizing the FutureBoardIndexes, and also trimming down child_boards
+    // to be its final size.
+
+    finalize_layer(
+        layer,
+        next_turn,
+        thread_offsets,
+        child_boards_used,
+        child_boards,
+        child_indices_pseudo_indices,
+        child_indices_thread_ids,
+    )
+}
+
+fn spawn_children<'scope, 'env>(
+    s: &'scope thread::Scope<'scope, 'env>,
+    parent: &'scope Layer,
+    thread_count: usize,
+    next_turn: PlayerTurn,
+    mut child_indices_pointer: PartitionedSliceMut<'scope, BOARD_WIDTH, Option<PseudoBoardIndex>>,
+    mut child_thread_ids_pointer: PartitionedSliceMut<'scope, BOARD_WIDTH, Option<ThreadId>>,
+    sender: Sender<InitialGenerationComplete<'scope>>,
+) {
+    // This transposition table is for FutureBoardIndexes for the same reason that the child_indices
+    // array is of FutureBoardIndexes
+    let table = Arc::new(TranspositionTable::new());
+
+    let parent_boards_per_thread = parent.boards.len() / thread_count;
+    let mut parent_boards_pointer = parent.boards.as_slice();
+
+    for (pos, i) in (0..thread_count).with_position() {
+        let thread_id = ThreadId { id: i as u8 };
+
+        // How many parent boards this thread will handle
+        let len = if pos == Position::Last {
+            // For the last thread include all remaining boards
+            parent_boards_pointer.len()
         } else {
-            // If there are no more nodes needing computation, the decision tree is
-            //  complete and we can stop iterating
-            None
+            parent_boards_per_thread
+        };
+
+        // Collecting the slices of the underlying data that we know the size of
+        let parent_boards_slice;
+        (parent_boards_slice, parent_boards_pointer) = parent_boards_pointer.split_at(len);
+
+        let child_indices_slice;
+        (child_indices_slice, child_indices_pointer) = child_indices_pointer.split_at_mut(len);
+
+        let child_thread_ids_slice;
+        (child_thread_ids_slice, child_thread_ids_pointer) =
+            child_thread_ids_pointer.split_at_mut(len);
+
+        // Cloning references to shared data
+        let table = Arc::clone(&table);
+        let sender = sender.clone();
+
+        s.spawn(move || {
+            generate_partial_layer(
+                thread_id,
+                parent_boards_slice,
+                child_indices_slice,
+                child_thread_ids_slice,
+                table,
+                next_turn,
+                sender,
+            )
+        });
+    }
+}
+
+fn handle_generation_completion<'scope>(
+    thread_count: usize,
+    receiver: Receiver<InitialGenerationComplete<'scope>>,
+    thread_offsets: &'scope mut Vec<FutureThreadOffset>,
+    child_boards_used: &'scope mut usize,
+    mut child_boards_pointer: PartitionedSliceMut<'scope, BOARD_WIDTH, u8>,
+) {
+    for _ in 0..thread_count {
+        // When they finish generation they won't immediately close.
+        // First they'll notify the main thread they're done and request access to a mutable
+        // slice of child_boards equal to the number of boards they generated.
+        let InitialGenerationComplete {
+            id,
+            boards_generated,
+            allocation_response_sender,
+        } = receiver
+            .recv()
+            .expect("Every thread sends exactly one message on this channel");
+
+        // Splitting off the mutable slice for the thread and sending it back.
+        thread_offsets[id.as_usize()] = FutureThreadOffset::Finalized(*child_boards_used as u32);
+
+        let allocated_boards;
+        (allocated_boards, child_boards_pointer) =
+            child_boards_pointer.split_at_mut(boards_generated);
+        *child_boards_used += boards_generated;
+
+        allocation_response_sender
+            .send(AllocationResponse { allocated_boards })
+            .expect("Every thread waits for a response on the oneshot it creates");
+
+        // Now the processed thread has everything it needs to finish copying its data over.
+    }
+}
+
+fn finalize_layer(
+    parent: &mut Layer,
+    next_turn: PlayerTurn,
+    thread_offsets: Vec<FutureThreadOffset>,
+    child_boards_used: usize,
+    child_boards: BoardVec,
+    mut child_indices_pseudo_indices: ChildIndexArray,
+    child_indices_thread_ids: PartitionedArray<BOARD_WIDTH, Option<ThreadId>>,
+) -> Layer {
+    // Confirming the FutureThreadOffsets are finalized
+    let thread_offsets = thread_offsets
+        .into_iter()
+        .map(|future_offset| match future_offset {
+            FutureThreadOffset::Finalized(offset) => offset,
+            FutureThreadOffset::Unfinalized => {
+                panic!("There are still unfinalized thread offsets")
+            }
+        })
+        .collect_vec();
+
+    // Finalizing the child_indices_pseudo_indices array in place
+    for (child_indices, thread_ids) in zip(
+        child_indices_pseudo_indices.iter_mut(),
+        child_indices_thread_ids.iter(),
+    ) {
+        for (index, thread_id) in zip(child_indices, thread_ids) {
+            *index = index.map(|pseudo_index| {
+                let thread_id = thread_id.as_ref().expect(
+                    "If a PseudoBoardIndex is populated, it is paired with a populated ThreadId",
+                );
+
+                pseudo_index
+                    .checked_add(thread_offsets[thread_id.as_usize()])
+                    .unwrap()
+            });
         }
     }
+
+    // Update the parent layer and construct the new Layer
+    parent.children = Children::Generated(child_indices_pseudo_indices);
+
+    #[cfg(debug_assertions)]
+    {
+        // We've copied over all of the boards as expected
+        for (index, board) in child_boards.iter().enumerate() {
+            if index < child_boards_used {
+                assert_ne!(board, &[0; BOARD_WIDTH]);
+            } else {
+                assert_eq!(board, &[0; BOARD_WIDTH]);
+            }
+        }
+    }
+
+    Layer {
+        boards: child_boards.trim_to_len(child_boards_used),
+        children: Children::Ungenerated,
+        player_turn: next_turn,
+    }
+}
+
+fn generate_partial_layer<'data>(
+    id: ThreadId,
+    parent_boards_slice: PartitionedSlice<'data, BOARD_WIDTH, u8>,
+    mut child_indices_slice: PartitionedSliceMut<'data, BOARD_WIDTH, Option<PseudoBoardIndex>>,
+    mut child_thread_ids_slice: PartitionedSliceMut<'data, BOARD_WIDTH, Option<ThreadId>>,
+    table: Arc<TranspositionTable<(ThreadId, PseudoBoardIndex)>>,
+    next_turn: PlayerTurn,
+    sender: Sender<InitialGenerationComplete<'data>>, // This lifetime could be problematic. It might be a different lifetime from parent_board_slice
+) {
+    // All three partitioned slices should have the same length, one partition per parent board
+    assert_eq!(child_indices_slice.len(), child_thread_ids_slice.len());
+    assert_eq!(parent_boards_slice.len(), child_indices_slice.len());
+
+    let mut child_boards = BoardVec::new();
+
+    // Doing the actual data generation
+    for (parent_board, (child_index, child_thread_id)) in zip(
+        parent_boards_slice.iter(),
+        zip(
+            child_indices_slice.iter_mut(),
+            child_thread_ids_slice.iter_mut(),
+        ),
+    ) {
+        let board = Board::new(parent_board);
+        if board.has_winner() {
+            continue;
+        }
+
+        // For each column of the parent, generate a child and record its PseudoBoardIndex in child_indices_slice
+        for column in 0..BOARD_WIDTH {
+            if let Some(child) = board.drop_piece(next_turn, column) {
+                let (transposed_id, transposed_index) = table.get_or_insert_with(&child, || {
+                    child_boards.push(child);
+
+                    // BoardIndexes are 1 + the underlying index
+                    (
+                        id.clone(),
+                        NonZeroU32::new(child_boards.len() as u32).unwrap(),
+                    )
+                });
+
+                child_index[column] = Some(transposed_index);
+                child_thread_id[column] = Some(transposed_id);
+            }
+        }
+    }
+
+    // Now that we've generated all the child that our parent boards have, we can record them in the true child_boards vec
+    let (one_sender, one_response) = oneshot::channel();
+
+    sender
+        .send(InitialGenerationComplete {
+            id,
+            boards_generated: child_boards.len(),
+            allocation_response_sender: one_sender,
+        })
+        .expect("The main thread waits for each child thread to send a response on this channel");
+
+    let AllocationResponse {
+        mut allocated_boards,
+    } = one_response
+        .recv()
+        .expect("The parent thread uses the channel we send it");
+
+    assert_eq!(allocated_boards.len(), child_boards.len());
+
+    for (true_board, generated_board) in zip(allocated_boards.iter_mut(), child_boards.iter()) {
+        *true_board = *generated_board;
+    }
+}
+
+struct InitialGenerationComplete<'scope> {
+    pub id: ThreadId,
+    pub boards_generated: usize,
+    pub allocation_response_sender: oneshot::Sender<AllocationResponse<'scope>>,
+}
+
+struct AllocationResponse<'scope> {
+    pub allocated_boards: PartitionedSliceMut<'scope, BOARD_WIDTH, u8>,
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{cell::RefCell, rc::Rc};
+    use std::num::NonZeroUsize;
 
-    use crate::{
-        consts::BOARD_WIDTH,
-        game_engine::{
-            board::Board, board_state::BoardState, layer_generator::LayerGenerator,
-            transposition::TranspositionTable,
-        },
+    use crate::game_engine::{
+        board::Board,
+        layer_generator::generate_layer,
+        partition::{BoardArray, ParitionedContainer},
+        tree::{Children, Layer, PlayerTurn},
     };
 
     #[test]
     fn layer_generator() {
-        let board_state = Rc::new(RefCell::new(BoardState::default()));
-        let first_generation = vec![board_state.clone()];
-
-        let mut layer_generator = LayerGenerator {
-            generation_1: first_generation,
-            generation_2: Vec::new(),
-            generation_1_is_new: false,
-            table: TranspositionTable::default(),
+        let starting_generation = BoardArray::new(1, 1);
+        let mut layer_one = Layer {
+            boards: starting_generation,
+            children: Children::Ungenerated,
+            player_turn: PlayerTurn::PlayerOne,
         };
 
-        assert!(layer_generator.next().is_some());
-        assert_eq!(
-            layer_generator.get_new_generation().len(),
-            BOARD_WIDTH as usize
-        );
-        assert_eq!(layer_generator.get_previous_generation().len(), 0);
+        let layer_two = generate_layer(&mut layer_one, NonZeroUsize::new(3).unwrap());
 
-        for _ in 0..BOARD_WIDTH {
-            assert!(layer_generator.next().is_some());
-        }
-        assert_eq!(
-            layer_generator.get_new_generation().len(),
-            (BOARD_WIDTH * 4) as usize
-        );
-        assert_eq!(layer_generator.get_previous_generation().len(), 0);
+        assert!(layer_one.children.is_generated());
+        assert_eq!(layer_two.boards.len(), 4);
 
-        let last_board = Board::from_arrays([
+        let underlying = Board::from_arrays([
             [0, 0, 0, 0, 0, 0, 0],
             [0, 0, 0, 0, 0, 0, 0],
             [0, 0, 0, 0, 0, 0, 0],
@@ -229,112 +389,30 @@ mod tests {
             [0, 0, 0, 0, 0, 0, 1],
         ]);
 
-        assert_eq!(
-            // Here the 5th child is really column 7, due to the alpha-beta move generation optimization
-            board_state.borrow().children[5].state.borrow().children[5]
-                .state
-                .borrow()
-                .board,
-            last_board
-        );
-
-        let board_state = Rc::new(RefCell::new(BoardState::default()));
-        let first_generation = vec![board_state];
-        let mut layer_generator = LayerGenerator {
-            generation_1: first_generation,
-            generation_2: Vec::new(),
-            generation_1_is_new: false,
-            table: TranspositionTable::default(),
+        let mut starting = BoardArray::new(0, 1);
+        *starting.get_mut(0) = underlying;
+        let mut layer_one = Layer {
+            boards: starting,
+            children: Children::Ungenerated,
+            player_turn: PlayerTurn::PlayerOne,
         };
 
-        for _ in 0..10_000 {
-            layer_generator.next();
-        }
+        let mut layer_two = generate_layer(&mut layer_one, NonZeroUsize::new(10).unwrap());
 
-        assert!(layer_generator.next().is_some());
+        assert!(layer_one.children.is_generated());
+        assert_eq!(layer_two.boards.len(), 7);
+
+        let layer_three = generate_layer(&mut layer_two, NonZeroUsize::new(3).unwrap());
+
+        assert!(layer_two.children.is_generated());
+        assert_eq!(layer_three.boards.len(), 49);
     }
 
     #[test]
-    fn get_bottom_two_layers() {
-        let mut table = TranspositionTable::default();
-        let (root, _) = table.get_board_state(Board::default(), false);
+    fn win_logged() {
+        // Yes winner
 
-        let (previous, new) = LayerGenerator::get_bottom_two_layers(&table);
-
-        assert_eq!(previous.len(), 1);
-        assert_eq!(new.len(), 0);
-
-        let mut layer_generator = LayerGenerator {
-            generation_1: previous,
-            generation_2: new,
-            generation_1_is_new: false,
-            table,
-        };
-        layer_generator.next();
-
-        assert_eq!(layer_generator.get_previous_generation().len(), 0);
-        assert_eq!(
-            layer_generator.get_new_generation().len(),
-            BOARD_WIDTH as usize
-        );
-
-        let (previous, new) = LayerGenerator::get_bottom_two_layers(&layer_generator.table);
-
-        assert_eq!(previous.len(), (BOARD_WIDTH / 2 + 1) as usize);
-        assert_eq!(new.len(), 0);
-
-        let mut layer_generator = LayerGenerator {
-            generation_1: previous,
-            generation_2: new,
-            generation_1_is_new: false,
-            table: layer_generator.table,
-        };
-        for _ in 0..(BOARD_WIDTH / 2 + 1) {
-            layer_generator.next();
-        }
-
-        assert_eq!(layer_generator.get_previous_generation().len(), 0);
-        assert_eq!(
-            layer_generator.get_new_generation().len(),
-            (BOARD_WIDTH * 4) as usize
-        );
-
-        let (previous, new) = LayerGenerator::get_bottom_two_layers(&layer_generator.table);
-
-        assert_eq!(previous.len(), (BOARD_WIDTH * BOARD_WIDTH / 2 + 1) as usize);
-        assert_eq!(new.len(), 0);
-
-        let mut layer_generator = LayerGenerator {
-            generation_1: previous,
-            generation_2: new,
-            generation_1_is_new: false,
-            table: layer_generator.table,
-        };
-
-        for _ in 0..100_000 {
-            layer_generator.next();
-        }
-
-        let previous_depth = layer_generator.get_previous_generation()[0]
-            .borrow()
-            .get_depth();
-        for previous_state in layer_generator.get_previous_generation().iter() {
-            assert_eq!(previous_state.borrow().get_depth(), previous_depth);
-        }
-
-        let new_depth = layer_generator.get_new_generation()[0].borrow().get_depth();
-        for new_state in layer_generator.get_new_generation().iter() {
-            assert_eq!(new_state.borrow().get_depth(), new_depth);
-        }
-
-        assert_eq!(previous_depth + 1, new_depth);
-
-        drop(root);
-    }
-
-    #[test]
-    fn try_generate_counts_correctly() {
-        let board = Board::from_arrays([
+        let underlying = Board::from_arrays([
             [2, 2, 2, 1, 0, 2, 2],
             [1, 1, 1, 2, 1, 1, 1],
             [2, 2, 1, 1, 1, 2, 1],
@@ -343,34 +421,70 @@ mod tests {
             [2, 2, 1, 1, 2, 1, 2],
         ]);
 
-        let mut table = TranspositionTable::default();
-        let (root, _) = table.get_board_state(board, true);
+        let mut boards = BoardArray::new(0, 1);
+        *boards.get_mut(0) = underlying;
 
-        let mut generator = LayerGenerator::new(table);
+        let mut layer = Layer {
+            boards,
+            children: Children::Ungenerated,
+            player_turn: PlayerTurn::PlayerTwo,
+        };
 
-        assert_eq!(generator.next(), Some(1));
+        let layer_two = generate_layer(&mut layer, NonZeroUsize::new(4).unwrap());
 
-        drop(root);
+        assert_eq!(layer_two.boards.len(), 1);
+        assert!(Board::new(layer_two.boards.get(0)).has_winner());
 
-        let board = Board::from_arrays([
-            [0, 0, 0, 0, 0, 0, 2],
-            [0, 0, 0, 0, 0, 0, 2],
-            [0, 0, 0, 0, 0, 0, 2],
-            [0, 0, 0, 0, 0, 0, 1],
-            [0, 0, 0, 0, 0, 0, 1],
-            [0, 0, 0, 0, 0, 0, 1],
+        // No winner
+
+        let mut boards = BoardArray::new(0, 1);
+        *boards.get_mut(0) = underlying;
+
+        let mut layer = Layer {
+            boards,
+            children: Children::Ungenerated,
+            player_turn: PlayerTurn::PlayerOne,
+        };
+
+        let layer_two = generate_layer(&mut layer, NonZeroUsize::new(4).unwrap());
+
+        assert_eq!(layer_two.boards.len(), 1);
+        assert!(!Board::new(layer_two.boards.get(0)).has_winner());
+    }
+
+    #[test]
+    fn wins_symmetrical() {
+        let underlying = Board::from_arrays([
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0],
+            [0, 0, 1, 1, 1, 0, 0],
         ]);
+        let mut boards = BoardArray::new(0, 1);
+        *boards.get_mut(0) = underlying;
 
-        let mut table = TranspositionTable::default();
-        let (root, _) = table.get_board_state(board, true);
+        let mut layer = Layer {
+            boards,
+            children: Children::Ungenerated,
+            player_turn: PlayerTurn::PlayerTwo,
+        };
 
-        let mut generator = LayerGenerator::new(table);
+        let layer_two = generate_layer(&mut layer, NonZeroUsize::new(6).unwrap());
 
-        for _ in 0..(7 + 49 + 343) {
-            let num_generated = generator.next().unwrap();
-            assert!(num_generated == 6 || num_generated == 0);
+        assert_eq!(layer_two.boards.len(), 4);
+
+        match &layer.children {
+            Children::Generated(partitioned_array) => {
+                assert!(Board::new(
+                    layer_two
+                        .boards
+                        .get(partitioned_array.get(0)[1].unwrap().get() as usize - 1)
+                )
+                .has_winner());
+            }
+            Children::Ungenerated => panic!(),
         }
-
-        drop(root);
     }
 }
